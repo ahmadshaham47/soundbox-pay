@@ -1,5 +1,5 @@
 {
-  "broker": "wss://REPLACE-ME.trycloudflare.com/mqtt",
+  "broker": "wss://adapted-luis-painting-tracker.trycloudflare.com/mqtt",
   "user": "web",
   "pass": "CHANGE-ME"
 }
