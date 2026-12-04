@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f766e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Soundbox Pay (prototype)</title>
+<!-- MQTT.js v5 browser bundle: exposes window.mqtt. Pinned to an exact release so a new upload can't change the page. -->
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  :root { --brand:#0f766e; --ink:#111827; --muted:#6b7280; --line:#e5e7eb; --bg:#f8fafc; --ok:#16a34a; --bad:#dc2626; --warn:#d97706; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--bg); }
+  main { max-width:440px; margin:0 auto; padding:20px 16px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:16px; padding:18px; margin-bottom:14px; }
+  .proto { font-size:12px; color:var(--warn); font-weight:600; letter-spacing:.04em; text-transform:uppercase; }
+  .payee { font-size:22px; font-weight:700; margin:4px 0 2px; }
+  .sub { color:var(--muted); font-size:13px; }
+  .row { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:13px; color:var(--muted); }
+  .dot { width:10px; height:10px; border-radius:50%; background:#9ca3af; flex:none; }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.wait { background:var(--warn); }
+  label { display:block; font-size:13px; font-weight:600; margin:12px 0 6px; }
+  input { width:100%; font-size:18px; padding:12px; border:1px solid var(--line); border-radius:10px; background:#fff; }
+  input:focus { outline:2px solid var(--brand); border-color:transparent; }
+  .amt { position:relative; } .amt span { position:absolute; left:12px; top:13px; color:var(--muted); font-size:18px; }
+  .amt input { padding-left:52px; font-size:26px; font-weight:700; }
+  button { width:100%; margin-top:18px; padding:15px; font-size:18px; font-weight:700; color:#fff; background:var(--brand); border:0; border-radius:12px; }
+  button:disabled { background:#9ca3af; }
+  .steps { list-style:none; padding:0; margin:0; }
+  .steps li { display:flex; gap:10px; align-items:center; padding:6px 0; color:var(--muted); }
+  .steps li.done { color:var(--ink); font-weight:600; }
+  .steps li.done .dot { background:var(--ok); }
+  .steps li.fail { color:var(--bad); font-weight:600; } .steps li.fail .dot { background:var(--bad); }
+  .err { color:var(--bad); font-size:14px; margin-top:10px; min-height:1em; }
+  .foot { text-align:center; font-size:12px; color:var(--muted); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <div class="proto">Prototype · test only · no real money moves</div>
+    <div class="sub" style="margin-top:8px">Paying</div>
+    <div class="payee" id="payee">—</div>
+    <div class="sub" id="payeeSub"></div>
+    <div class="row"><span class="dot" id="brokerDot"></span><span id="brokerTxt">Connecting…</span></div>
+    <div class="row"><span class="dot" id="devDot"></span><span id="devTxt">Speaker status unknown</span></div>
+  </div>
+
+  <form class="card" id="form" autocomplete="on">
+    <label for="sender">Your name</label>
+    <input id="sender" name="name" maxlength="40" placeholder="e.g. Ali Khan" autocomplete="name" required>
+    <label for="amount">Amount</label>
+    <div class="amt"><span>Rs</span><input id="amount" inputmode="decimal" placeholder="0" required></div>
+    <button id="send" type="submit" disabled>Send</button>
+    <div class="err" id="err"></div>
+  </form>
+
+  <div class="card hidden" id="result">
+    <div class="sub" id="txnLine"></div>
+    <ul class="steps">
+      <li id="stSent"><span class="dot"></span>Sent to broker</li>
+      <li id="stRecv"><span class="dot"></span>Received by speaker</li>
+      <li id="stPlay"><span class="dot"></span>Announced</li>
+    </ul>
+    <button type="button" id="again">New payment</button>
+  </div>
+
+  <div class="foot">Tip: Share → <b>Add to Home Screen</b> to keep this as an app icon.</div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  // ---- 1. Read the QR parameters ------------------------------------------
+  // QR URL: https://<host>/<repo>/?d=<IMEI>&n=<shop name>&r=<raast id, optional>
+  var q = new URLSearchParams(location.search);
+  var dev = (q.get("d") || "").trim();
+  var shop = (q.get("n") || "").trim();
+  var raast = (q.get("r") || "").trim();
+  var $ = function (id) { return document.getElementById(id); };
+  var send = $("send"), err = $("err");
+
+  $("payee").textContent = shop || "Unknown shop";
+  $("payeeSub").textContent = raast ? ("Raast ID " + raast) : (dev ? "Speaker " + dev.slice(-4) : "");
+  try { $("sender").value = localStorage.getItem("sb_sender") || ""; } catch (e) {}
+
+  if (!/^[0-9A-Za-z_-]{4,40}$/.test(dev)) { fail("This QR has no valid device ID. Scan the shop's QR again."); return; }
+
+  // ---- 2. Helpers -----------------------------------------------------------
+  function fail(msg) { err.textContent = msg; }
+  function setDot(dot, txt, cls, text) { $(dot).className = "dot " + cls; $(txt).textContent = text; }
+  // Names: no '|', at most 48 bytes UTF-8 (contract rule), cut on a character boundary
+  function cleanName(s) {
+    s = (s || "").replace(/\|/g, "/").replace(/\s+/g, " ").trim();
+    var enc = new TextEncoder(), out = "";
+    for (var ch of s) { if (enc.encode(out + ch).length > 48) break; out += ch; }
+    return out;
+  }
+  // "1,550.5" -> 155050 paisa, done on the string to avoid float errors
+  function toPaisa(txt) {
+    var t = (txt || "").replace(/[,\s]/g, "");
+    var m = /^(\d{1,9})(?:\.(\d{1,2}))?$/.exec(t);
+    if (!m) return null;
+    var p = parseInt(m[1], 10) * 100 + parseInt(((m[2] || "") + "00").slice(0, 2), 10);
+    return p >= 100 ? p : null;   // minimum Rs 1
+  }
+  function pad(n, w) { n = String(n); while (n.length < w) n = "0" + n; return n; }
+  function txnId() {
+    var d = new Date();
+    return "W-" + d.getFullYear() + pad(d.getMonth() + 1, 2) + pad(d.getDate(), 2) + "-" +
+      pad(d.getHours(), 2) + pad(d.getMinutes(), 2) + pad(d.getSeconds(), 2) + "-" +
+      pad(Math.floor(Math.random() * 10000), 4);
+  }
+
+  // ---- 3. Connect: broker address comes from config.json next to this page --
+  var client = null, current = null, timer = null;
+  var T_TXN = "ss/v1/" + dev + "/txn", T_ACK = "ss/v1/" + dev + "/ack", T_ST = "ss/v1/" + dev + "/status";
+
+  fetch("config.json?t=" + Date.now(), { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error("config " + r.status); return r.json(); })
+    .then(connect)
+    .catch(function (e) { setDot("brokerDot", "brokerTxt", "bad", "Could not load settings"); fail(String(e.message || e)); });
+
+  function connect(cfg) {
+    client = mqtt.connect(cfg.broker, {
+      username: cfg.user, password: cfg.pass,
+      clientId: "web-" + Math.random().toString(16).slice(2, 10),
+      keepalive: 30, reconnectPeriod: 3000, connectTimeout: 15000, clean: true
+    });
+    client.on("connect", function () {
+      setDot("brokerDot", "brokerTxt", "ok", "Connected");
+      send.disabled = false; err.textContent = "";
+      client.subscribe([T_ACK, T_ST], { qos: 1 });
+    });
+    client.on("reconnect", function () { setDot("brokerDot", "brokerTxt", "wait", "Reconnecting…"); });
+    client.on("close", function () { send.disabled = true; setDot("brokerDot", "brokerTxt", "bad", "Not connected"); });
+    client.on("error", function (e) { fail("Broker: " + (e && e.message ? e.message : e)); });
+    client.on("message", function (topic, buf) {
+      var m; try { m = JSON.parse(buf.toString()); } catch (e) { return; }
+      if (topic === T_ST) {
+        if (m.online) setDot("devDot", "devTxt", "ok", "Speaker online" + (m.csq != null ? " · signal " + m.csq : ""));
+        else setDot("devDot", "devTxt", "bad", "Speaker offline");
+      } else if (topic === T_ACK && current && m.kind === "txn" && m.id === current) {
+        if (m.stage === "received") mark("stRecv", "done");
+        else if (m.stage === "played") { mark("stRecv", "done"); mark("stPlay", "done"); clearTimeout(timer); }
+        else if (m.stage === "rejected") { mark("stRecv", "fail"); $("stRecv").lastChild.textContent = "Rejected (" + (m.reason || "?") + ")"; clearTimeout(timer); }
+      }
+    });
+  }
+
+  // ---- 4. Send ---------------------------------------------------------------
+  function mark(id, cls) { $(id).className = cls; }
+  $("form").addEventListener("submit", function (ev) {
+    ev.preventDefault(); err.textContent = "";
+    var name = cleanName($("sender").value);
+    var paisa = toPaisa($("amount").value);
+    if (!name) return fail("Enter your name.");
+    if (paisa === null) return fail("Enter an amount of at least Rs 1 (up to 2 decimals).");
+    if (!client || !client.connected) return fail("Not connected to the broker yet.");
+    try { localStorage.setItem("sb_sender", name); } catch (e) {}
+
+    current = txnId();
+    var msg = {
+      v: 1, txn_id: current, amount_paisa: paisa, currency: "PKR",
+      payer_name: name, payee_name: cleanName(shop), channel: "raast",
+      ts: Math.floor(Date.now() / 1000), lang: "ur"
+    };   // v1: no "sig" field; the device is built with SB_REQUIRE_SIG=n
+    send.disabled = true;
+    client.publish(T_TXN, JSON.stringify(msg), { qos: 1 }, function (e) {
+      send.disabled = false;
+      if (e) return fail("Send failed: " + e.message);
+      $("form").classList.add("hidden"); $("result").classList.remove("hidden");
+      $("txnLine").textContent = "Rs " + (paisa / 100).toLocaleString("en-PK", { minimumFractionDigits: paisa % 100 ? 2 : 0, maximumFractionDigits: 2 }) + " · " + current;
+      mark("stSent", "done"); mark("stRecv", ""); mark("stPlay", "");
+      $("stRecv").lastChild.textContent = "Received by speaker";
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        if ($("stPlay").className !== "done") fail("No answer from the speaker within 20 s. Is it online?");
+      }, 20000);
+    });
+  });
+  $("again").addEventListener("click", function () {
+    current = null; clearTimeout(timer); err.textContent = "";
+    $("amount").value = ""; $("result").classList.add("hidden"); $("form").classList.remove("hidden");
+  });
+})();
+</script>
+</body>
+</html>

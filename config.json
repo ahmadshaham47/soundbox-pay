@@ -1,0 +1,5 @@
+{
+  "broker": "wss://REPLACE-ME.trycloudflare.com/mqtt",
+  "user": "web",
+  "pass": "CHANGE-ME"
+}
